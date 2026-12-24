@@ -3,17 +3,22 @@ import time
 import base64
 import requests
 import pandas as pd
-import numpy as np
 
 TG_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
 CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
+
+# 13 твоих монет + 2 новые (DOGEUSDT, LINKUSDT) = 15 монет
+SYMBOLS = (
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
+    "LTCUSDT", "DASHUSDT", "AVAXUSDT", "UNIUSDT", "AAVEUSDT",
+    "SUIUSDT", "TAOUSDT", "HYPEUSDT", "DOGEUSDT", "LINKUSDT"
+)
 
 TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
 def send_tg(text: str):
     if not TG_TOKEN or not CHAT_ID:
-        print(text, flush=True)
         return
     try:
         requests.post(
@@ -25,8 +30,6 @@ def send_tg(text: str):
         print(f"TG err: {e}", flush=True)
 
 def download_year_15m(symbol: str) -> pd.DataFrame:
-    """Скачивает ~35 000 свечей (15m) за последние 365 дней с Binance Vision."""
-    print(f"Загрузка 15m истории за 365 дней для {symbol}...", flush=True)
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - 365 * 24 * 3600 * 1000
     all_rows = []
@@ -52,10 +55,14 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
                     float(next(it))
                 ))
             cur_start = all_rows[-1][0] + 900_000
-            time.sleep(0.08)
+            time.sleep(0.05)
         except Exception as e:
-            print(f"Ошибка загрузки: {e}", flush=True)
+            print(f"Ошибка загрузки {symbol}: {e}", flush=True)
             break
+
+    if len(all_rows) < 2000:
+        print(f"{symbol}: недостаточно истории ({len(all_rows)} свечей), пропускаем.", flush=True)
+        return pd.DataFrame()
 
     df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
@@ -67,12 +74,6 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
     print(f"{symbol}: загружено {len(df)} свечей.", flush=True)
     return df
 def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_pct: float, rr: float, use_trend: bool, use_vol: bool):
-    """
-    Азия: 00:00 - 06:59 UTC (05:00 - 11:59 Алматы).
-    Торговое окно (Лондон/Европа): 07:00 - 11:59 UTC (12:00 - 16:59 Алматы).
-    mode='BREAKOUT' -> вход на пробой границы Азии.
-    mode='SWEEP' -> вход на ложный вынос (возврат внутрь Азии после снятия ликвидности).
-    """
     results = []
     grouped = df.groupby("date")
 
@@ -88,7 +89,7 @@ def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_
         if rng_pct < min_rng_pct or rng_pct > max_rng_pct:
             continue
 
-        trade = None  # (side, entry, sl, tp)
+        trade = None
         swept_high = False
         swept_low = False
 
@@ -114,7 +115,6 @@ def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_
                         break
                 continue
 
-            # Ищем вход только в первые 4 часа после Азии (07:00 - 10:59 UTC)
             if hr >= 11:
                 break
 
@@ -142,14 +142,12 @@ def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_
                 if l < a_low:
                     swept_low = True
 
-                # Ложный вынос верха и возврат под границу Азии -> SHORT
                 if swept_high and c < a_high and c < o and dn_trend and vol_ok:
                     entry = c
                     sl = a_high * 1.002
                     risk = sl - entry
                     if risk > 0:
                         trade = ("SHORT", entry, sl, entry - risk * rr)
-                # Ложный вынос низа и возврат над границей Азии -> LONG
                 elif swept_low and c > a_low and c > o and up_trend and vol_ok:
                     entry = c
                     sl = a_low * 0.998
@@ -162,13 +160,13 @@ def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_
         return 0, 0.0, -999.0
     wins = sum(1 for r in results if r > 0)
     wr = round((wins / total) * 100.0, 1)
-    net_r = round(sum(results) - total * 0.05, 1)  # Вычитаем 0.05R на комиссию биржи
+    net_r = round(sum(results) - total * 0.05, 1)
     return total, wr, net_r
 
 def run_optimizer():
-    report_lines = ["🔬 <b>ОПТИМИЗАЦИЯ СЕССИОННОЙ СТРАТЕГИИ ЗА 1 ГОД (15M)</b>\n"]
+    best_per_coin = []
 
-    for sym in ("ETHUSDT", "SOLUSDT"):
+    for sym in SYMBOLS:
         df = download_year_15m(sym)
         if df.empty:
             continue
@@ -183,20 +181,30 @@ def run_optimizer():
                             if cnt >= 25:
                                 combos.append((net_r, wr, cnt, mode, f"{min_r}-{max_r}%", rr, use_trend, use_vol))
 
-        combos.sort(key=lambda x: x[0], reverse=True)
-        report_lines.append(f"🪙 <b>{sym} — ТОП-3 за 365 дней:</b>")
-        for idx, c in enumerate(combos[:3], 1):
-            net_r, wr, cnt, mode, rng, rr, tr, vl = c
-            m_name = "Пробой Азии" if mode == "BREAKOUT" else "Ложный вынос (Sweep)"
-            tr_txt = "+EMA200" if tr else "без EMA"
-            vl_txt = "+Объём" if vl else ""
-            report_lines.append(
-                f"{idx}. <b>{net_r:+}R</b> | WR: <b>{wr}%</b> ({cnt} сд.)\n"
-                f"   └ {m_name} | Азия: {rng} | RR 1:{rr} ({tr_txt} {vl_txt})"
-            )
-        report_lines.append("")
+        if combos:
+            combos.sort(key=lambda x: x[0], reverse=True)
+            best_per_coin.append((sym, combos[0]))
 
-    full_msg = "\n".join(report_lines)
+    best_per_coin.sort(key=lambda x: x[1][0], reverse=True)
+
+    lines = ["🏆 <b>РЕЙТИНГ 15 МОНЕТ ЗА 1 ГОД (СЕССИОННАЯ СТРАТЕГИЯ)</b>\n"]
+    total_plus_r = 0.0
+
+    for rank, (sym, c) in enumerate(best_per_coin, 1):
+        net_r, wr, cnt, mode, rng, rr, tr, vl = c
+        if net_r > 0:
+            total_plus_r += net_r
+        icon = "🟢" if net_r > 5 else ("🟡" if net_r > 0 else "🔴")
+        m_name = "Пробой" if mode == "BREAKOUT" else "Sweep"
+        tr_txt = "+EMA" if tr else ""
+        vl_txt = "+Vol" if vl else ""
+        lines.append(
+            f"{rank}. {icon} <b>{sym}</b>: <b>{net_r:+}R</b> | WR {wr}% ({cnt} сд.)\n"
+            f"   └ {m_name} | Азия {rng} | RR 1:{rr} {tr_txt} {vl_txt}"
+        )
+
+    lines.append(f"\n💰 <b>Сумма по плюсовым монетам: {round(total_plus_r, 1):+}R за год</b>")
+    full_msg = "\n".join(lines)
     print(full_msg.replace("<b>", "").replace("</b>", ""), flush=True)
     send_tg(full_msg)
 
