@@ -1,138 +1,204 @@
-import os, time, datetime, requests
+import os
+import time
+import base64
+import requests
 import pandas as pd
 import numpy as np
 
 TG_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
-TG_CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "531386055").split())
+CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
 
-SYMBOLS = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT",
-    "UNIUSDT", "AVAXUSDT", "SUIUSDT", "INJUSDT",
-    "AAVEUSDT", "JTOUSDT", "ENAUSDT", "TAOUSDT"
-]
+TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
+BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-BV_URL = "https:" + "//data-api.binance.vision" + "/api/v3/klines"
-CB_BASE = "https:" + "//://coinbase.com" + "/products/"
-TG_API = "https:" + "//api.telegram.org" + "/bot"
-
-def send_telegram(message):
-    if not TG_TOKEN or not TG_CHAT_ID:
-        print("ОШИБКА: не заданы TG_TOKEN или TG_CHAT_ID!")
+def send_tg(text: str):
+    if not TG_TOKEN or not CHAT_ID:
+        print(text, flush=True)
         return
     try:
-        r = requests.post(TG_API + TG_TOKEN + "/sendMessage", json={"chat_id": TG_CHAT_ID, "text": message, "parse_mode": "HTML"}, timeout=10)
-        print(f"TG {r.status_code}: {r.text[:80]}")
+        requests.post(
+            f"{TG_API}{TG_TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
+            timeout=15
+        )
     except Exception as e:
-        print(f"Сбой отправки: {e}")
+        print(f"TG err: {e}", flush=True)
 
-def get_candles(symbol, timeframe="15m", limit=60):
-    try:
-        r_bv = requests.get(BV_URL, params={"symbol": symbol, "interval": timeframe, "limit": limit}, headers=HEADERS, timeout=10)
-        if r_bv.status_code == 200 and isinstance(r_bv.json(), list) and len(r_bv.json()) >= 30:
-            df = pd.DataFrame([row[:6] for row in r_bv.json()], columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-            for col in ['open', 'high', 'low', 'close', 'volume']: df[col] = df[col].astype(float)
-            return df
-    except Exception: pass
+def download_year_15m(symbol: str) -> pd.DataFrame:
+    """Скачивает ~35 000 свечей (15m) за последние 365 дней с Binance Vision."""
+    print(f"Загрузка 15m истории за 365 дней для {symbol}...", flush=True)
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - 365 * 24 * 3600 * 1000
+    all_rows = []
+    cur_start = start_ms
 
-    coin = symbol.replace("USDT", "")
-    url_cb = f"{CB_BASE}{coin}-USD/candles"
-    try:
-        gran = 3600 if timeframe == "1h" else 900
-        req_lim = limit if timeframe in ("15m", "1h") else limit * 2
-        r = requests.get(url_cb, params={"granularity": gran}, headers=HEADERS, timeout=10)
-        if r.status_code == 200 and isinstance(r.json(), list) and len(r.json()) >= 30:
-            df = pd.DataFrame(r.json()[:req_lim], columns=['timestamp', 'low', 'high', 'open', 'close', 'volume']).iloc[::-1].reset_index(drop=True)
-            for col in ['open', 'high', 'low', 'close', 'volume']: df[col] = df[col].astype(float)
-            if timeframe in ("15m", "1h"): return df.tail(limit).reset_index(drop=True)
-            df['dt'] = pd.to_datetime(df['timestamp'], unit='s')
-            return df.set_index('dt').resample('30min').agg({'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'}).dropna().reset_index().tail(limit).reset_index(drop=True)
-    except Exception: pass
-    return None
+    while cur_start < end_ms:
+        try:
+            r = requests.get(
+                BINANCE_URL,
+                params={"symbol": symbol, "interval": "15m", "startTime": cur_start, "limit": 1000},
+                timeout=15
+            ).json()
+            if not isinstance(r, list) or len(r) == 0:
+                break
+            for item in r:
+                it = iter(item)
+                all_rows.append((
+                    int(next(it)),
+                    float(next(it)),
+                    float(next(it)),
+                    float(next(it)),
+                    float(next(it)),
+                    float(next(it))
+                ))
+            cur_start = all_rows[-1][0] + 900_000
+            time.sleep(0.08)
+        except Exception as e:
+            print(f"Ошибка загрузки: {e}", flush=True)
+            break
 
-def get_1h_adx(symbol):
-    df = get_candles(symbol, "1h", limit=50)
-    if df is None or len(df) < 30: return 20.0
-    h, l, c = df['high'], df['low'], df['close']
-    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    plus_dm = np.where(h.diff().clip(lower=0) > (-l.diff()).clip(lower=0), h.diff().clip(lower=0), 0.0)
-    minus_dm = np.where((-l.diff()).clip(lower=0) > h.diff().clip(lower=0), (-l.diff()).clip(lower=0), 0.0)
-    atr = tr.ewm(alpha=1/14, adjust=False).mean()
-    plus_di = 100 * pd.Series(plus_dm).ewm(alpha=1/14, adjust=False).mean() / atr
-    minus_di = 100 * pd.Series(minus_dm).ewm(alpha=1/14, adjust=False).mean() / atr
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1)
-    return round(float(dx.ewm(alpha=1/14, adjust=False).mean().iloc[-2]), 1)
-
-def add_reversal_indicators(df):
-    df['sma20'] = df['close'].rolling(20).mean()
-    std20 = df['close'].rolling(20).std()
-    df['bb_upper'] = df['sma20'] + (std20 * 2.1)
-    df['bb_lower'] = df['sma20'] - (std20 * 2.1)
-    delta = df['close'].diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    df['rsi'] = 100 - (100 / (1 + (gain / loss)))
+    df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
+    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    df["date"] = df["dt"].dt.date
+    df["hour"] = df["dt"].dt.hour
+    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
+    df["vol_sma"] = df["vol"].rolling(20).mean()
+    print(f"{symbol}: загружено {len(df)} свечей.", flush=True)
     return df
+def test_asia_strategy(df: pd.DataFrame, mode: str, min_rng_pct: float, max_rng_pct: float, rr: float, use_trend: bool, use_vol: bool):
+    """
+    Азия: 00:00 - 06:59 UTC (05:00 - 11:59 Алматы).
+    Торговое окно (Лондон/Европа): 07:00 - 11:59 UTC (12:00 - 16:59 Алматы).
+    mode='BREAKOUT' -> вход на пробой границы Азии.
+    mode='SWEEP' -> вход на ложный вынос (возврат внутрь Азии после снятия ликвидности).
+    """
+    results = []
+    grouped = df.groupby("date")
 
-def check_reversal(symbol, timeframe, adx_1h):
-    if adx_1h >= 32: return None
-    df = get_candles(symbol, timeframe=timeframe, limit=50)
-    if df is None or len(df) < 25: return None
+    for _, day_df in grouped:
+        asia = day_df[(day_df["hour"] >= 0) & (day_df["hour"] < 7)]
+        session = day_df[(day_df["hour"] >= 7) & (day_df["hour"] < 15)]
+        if len(asia) < 20 or len(session) < 12:
+            continue
 
-    df = add_reversal_indicators(df)
-    curr, prev = df.iloc[-2], df.iloc[-3]
-    price, rsi = curr['close'], round(curr['rsi'], 1)
-    body = abs(curr['close'] - curr['open'])
-    lower_wick = min(curr['open'], curr['close']) - curr['low']
-    upper_wick = curr['high'] - max(curr['open'], curr['close'])
+        a_high = float(asia["high"].max())
+        a_low = float(asia["low"].min())
+        rng_pct = ((a_high - a_low) / a_low) * 100.0
+        if rng_pct < min_rng_pct or rng_pct > max_rng_pct:
+            continue
 
-    touched_bottom = (curr['low'] <= curr['bb_lower']) or (prev['close'] <= prev['bb_lower'])
-    bullish_rej = (curr['close'] > curr['open']) or (lower_wick > body * 1.2)
-    if touched_bottom and rsi <= 30 and bullish_rej:
-        sl = round(min(curr['low'], prev['low']) * 0.997, 4)
-        tp = round(curr['sma20'], 4)
-        if (tp - price) / price < 0.008: tp = round(price * 1.015, 4)
-        return (
-            f"🧲🟢 <b>ЛОВЕЦ ДНА — ЛОНГ ({timeframe})</b>\n\n"
-            f"🪙 Монета: <b>#{symbol}</b>\n"
-            f"💵 Вход: <code>{round(price, 4)}</code>\n"
-            f"🛡️ Стоп: <code>{sl}</code>\n"
-            f"💰 Тейк: <code>{tp}</code>\n\n"
-            f"📊 RSI: <b>{rsi}</b> | ADX 1H: <b>{adx_1h}</b> (флэт)\n"
-            f"💡 <i>Снята нижняя граница Боллинджера, пошел откуп.</i>"
-        )
+        trade = None  # (side, entry, sl, tp)
+        swept_high = False
+        swept_low = False
 
-    touched_top = (curr['high'] >= curr['bb_upper']) or (prev['close'] >= prev['bb_upper'])
-    bearish_rej = (curr['close'] < curr['open']) or (upper_wick > body * 1.2)
-    if touched_top and rsi >= 70 and bearish_rej:
-        sl = round(max(curr['high'], prev['high']) * 1.003, 4)
-        tp = round(curr['sma20'], 4)
-        if (price - tp) / price < 0.008: tp = round(price * 0.985, 4)
-        return (
-            f"🧲🔴 <b>ЛОВЕЦ ПИКА — ШОРТ ({timeframe})</b>\n\n"
-            f"🪙 Монета: <b>#{symbol}</b>\n"
-            f"💵 Вход: <code>{round(price, 4)}</code>\n"
-            f"🛡️ Стоп: <code>{sl}</code>\n"
-            f"💰 Тейк: <code>{tp}</code>\n\n"
-            f"📊 RSI: <b>{rsi}</b> | ADX 1H: <b>{adx_1h}</b> (флэт)\n"
-            f"💡 <i>Прокол верхней границы Боллинджера, пошел отбой.</i>"
-        )
-    return None
+        for _, row in session.iterrows():
+            h, l, c, o = float(row["high"]), float(row["low"]), float(row["close"]), float(row["open"])
+            hr = int(row["hour"])
+
+            if trade is not None:
+                side, entry, sl, tp = trade
+                if side == "LONG":
+                    if l <= sl:
+                        results.append(-1.0)
+                        break
+                    elif h >= tp:
+                        results.append(rr)
+                        break
+                else:
+                    if h >= sl:
+                        results.append(-1.0)
+                        break
+                    elif l <= tp:
+                        results.append(rr)
+                        break
+                continue
+
+            # Ищем вход только в первые 4 часа после Азии (07:00 - 10:59 UTC)
+            if hr >= 11:
+                break
+
+            vol_ok = (float(row["vol"]) >= float(row["vol_sma"]) * 1.1) if use_vol else True
+            up_trend = (c > float(row["ema200"])) if use_trend else True
+            dn_trend = (c < float(row["ema200"])) if use_trend else True
+
+            if mode == "BREAKOUT":
+                if c > a_high and up_trend and vol_ok:
+                    entry = c
+                    sl = max(a_low, entry - (a_high - a_low) * 0.75)
+                    risk = entry - sl
+                    if risk > 0:
+                        trade = ("LONG", entry, sl, entry + risk * rr)
+                elif c < a_low and dn_trend and vol_ok:
+                    entry = c
+                    sl = min(a_high, entry + (a_high - a_low) * 0.75)
+                    risk = sl - entry
+                    if risk > 0:
+                        trade = ("SHORT", entry, sl, entry - risk * rr)
+
+            elif mode == "SWEEP":
+                if h > a_high:
+                    swept_high = True
+                if l < a_low:
+                    swept_low = True
+
+                # Ложный вынос верха и возврат под границу Азии -> SHORT
+                if swept_high and c < a_high and c < o and dn_trend and vol_ok:
+                    entry = c
+                    sl = a_high * 1.002
+                    risk = sl - entry
+                    if risk > 0:
+                        trade = ("SHORT", entry, sl, entry - risk * rr)
+                # Ложный вынос низа и возврат над границей Азии -> LONG
+                elif swept_low and c > a_low and c > o and up_trend and vol_ok:
+                    entry = c
+                    sl = a_low * 0.998
+                    risk = entry - sl
+                    if risk > 0:
+                        trade = ("LONG", entry, sl, entry + risk * rr)
+
+    total = len(results)
+    if total < 25:
+        return 0, 0.0, -999.0
+    wins = sum(1 for r in results if r > 0)
+    wr = round((wins / total) * 100.0, 1)
+    net_r = round(sum(results) - total * 0.05, 1)  # Вычитаем 0.05R на комиссию биржи
+    return total, wr, net_r
+
+def run_optimizer():
+    report_lines = ["🔬 <b>ОПТИМИЗАЦИЯ СЕССИОННОЙ СТРАТЕГИИ ЗА 1 ГОД (15M)</b>\n"]
+
+    for sym in ("ETHUSDT", "SOLUSDT"):
+        df = download_year_15m(sym)
+        if df.empty:
+            continue
+
+        combos = []
+        for mode in ("BREAKOUT", "SWEEP"):
+            for min_r, max_r in ((0.4, 2.5), (0.6, 3.5), (0.8, 4.5)):
+                for rr in (1.5, 2.0, 2.5, 3.0):
+                    for use_trend in (True, False):
+                        for use_vol in (True, False):
+                            cnt, wr, net_r = test_asia_strategy(df, mode, min_r, max_r, rr, use_trend, use_vol)
+                            if cnt >= 25:
+                                combos.append((net_r, wr, cnt, mode, f"{min_r}-{max_r}%", rr, use_trend, use_vol))
+
+        combos.sort(key=lambda x: x[0], reverse=True)
+        report_lines.append(f"🪙 <b>{sym} — ТОП-3 за 365 дней:</b>")
+        for idx, c in enumerate(combos[:3], 1):
+            net_r, wr, cnt, mode, rng, rr, tr, vl = c
+            m_name = "Пробой Азии" if mode == "BREAKOUT" else "Ложный вынос (Sweep)"
+            tr_txt = "+EMA200" if tr else "без EMA"
+            vl_txt = "+Объём" if vl else ""
+            report_lines.append(
+                f"{idx}. <b>{net_r:+}R</b> | WR: <b>{wr}%</b> ({cnt} сд.)\n"
+                f"   └ {m_name} | Азия: {rng} | RR 1:{rr} ({tr_txt} {vl_txt})"
+            )
+        report_lines.append("")
+
+    full_msg = "\n".join(report_lines)
+    print(full_msg.replace("<b>", "").replace("</b>", ""), flush=True)
+    send_tg(full_msg)
 
 if __name__ == "__main__":
-    now_min = datetime.datetime.now(datetime.timezone.utc).minute
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    check_30m = (now_min % 30 < 15) or is_manual
-    found = 0
-
-    for symbol in SYMBOLS:
-        adx_1h = get_1h_adx(symbol)
-        for tf in (["15m", "30m"] if check_30m else ["15m"]):
-            msg = check_reversal(symbol, tf, adx_1h)
-            if msg:
-                send_telegram(msg)
-                found += 1
-        time.sleep(0.4)
-
-    if is_manual and found == 0:
-        send_telegram("🧲 <b>Ловец Дна и Пиков (15m/30m + ADX)</b>: проверка 12 монет завершена, крайних пиков во флэте сейчас нет.")
+    run_optimizer()
