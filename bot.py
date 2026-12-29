@@ -137,17 +137,19 @@ def collect_coin_trades(sym: str, df: pd.DataFrame) -> list:
 
     return trades
 
-def simulate_portfolio(all_trades: list, max_per_hour: int, risk_usd: float, title: str):
-    # Сортируем по времени входа и силе импульса
+def simulate_concurrent_cap(all_trades: list, max_open: int, risk_usd: float, title: str):
+    """Симулирует портфель с жёстким лимитом на число ОДНОВРЕМЕННО открытых сделок."""
     sorted_tr = sorted(all_trades, key=lambda x: (x[0], -x[4]))
-    hour_counts = {}
+    active_exits = []
     daily_pnl = {}
     accepted = []
 
     for ent_ts, ext_ts, d, r_net, strength in sorted_tr:
-        if max_per_hour > 0 and hour_counts.get(ent_ts, 0) >= max_per_hour:
+        # Убираем сделки, которые к моменту нового входа уже закрылись по стопу или тейку
+        active_exits = [t for t in active_exits if t > ent_ts]
+        if len(active_exits) >= max_open:
             continue
-        hour_counts[ent_ts] = hour_counts.get(ent_ts, 0) + 1
+        active_exits.append(ext_ts)
         accepted.append((ext_ts, r_net))
         daily_pnl[d] = daily_pnl.get(d, 0.0) + r_net * risk_usd
 
@@ -169,25 +171,16 @@ def simulate_portfolio(all_trades: list, max_per_hour: int, risk_usd: float, tit
 
 def run_24coins_test():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ ПО 24 ЛИКВИДНЫМ МОНЕТАМ БЕЗ ОТБОРА ЛИДЕРОВ (365 ДНЕЙ | РИСК ${risk_usd}) ===", flush=True)
+    print(f"=== ТЕСТ ПО 24 МОНЕТАМ С ЛИМИТОМ ОДНОВРЕМЕННЫХ СДЕЛОК (365 ДНЕЙ | РИСК ${risk_usd}) ===", flush=True)
 
     all_trades = []
-    plus_cnt = 0
-
     for sym in SYMBOLS_24:
         df = download_year_1h(sym)
-        if df.empty:
-            continue
-        tr = collect_coin_trades(sym, df)
-        all_trades.extend(tr)
-        s_r = round(sum(x[3] for x in tr), 1)
-        if s_r > 0:
-            plus_cnt += 1
-        print(f"{sym:9s} | {len(tr):2d} сд. | Итог: {s_r:+6.1f}R ({round(s_r * risk_usd, 1):+}$)", flush=True)
+        if not df.empty:
+            all_trades.extend(collect_coin_trades(sym, df))
 
-    print(f"\nИз 24 монет закрыли год в плюсе: {plus_cnt} монет.", flush=True)
-    simulate_portfolio(all_trades, max_per_hour=0, risk_usd=risk_usd, title="1. ВСЕ СИГНАЛЫ ПОДРЯД (без ограничений по 24 монетам):")
-    simulate_portfolio(all_trades, max_per_hour=2, risk_usd=risk_usd, title="2. С ЗАЩИТОЙ ПРОП-СЧЁТА (не более 2 сигналов в час):")
+    simulate_concurrent_cap(all_trades, max_open=2, risk_usd=risk_usd, title="1. ВСЕ 24 МОНЕТЫ | Не более 2 открытых сделок одновременно (макс. риск -$50):")
+    simulate_concurrent_cap(all_trades, max_open=3, risk_usd=risk_usd, title="2. ВСЕ 24 МОНЕТЫ | Не более 3 открытых сделок одновременно (макс. риск -$75):")
 
 if __name__ == "__main__":
     run_24coins_test()
