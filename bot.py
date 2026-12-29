@@ -228,9 +228,9 @@ def main():
         save_state(state)
         send_telegram(f"🔄 <b>АВТО-АДАПТАЦИЯ MACD-БОТА (24 -> ТОП-6 | RR 1:3)</b>\nАктуальные лидеры на следующие 14 дней:\n<b>{', '.join(active_symbols)}</b>")
 
-    if now_alm.weekday() >= 5 or (now_alm.month, now_alm.day) in HOLIDAYS:
-        print(f"[{time_str}] Выходной или праздник. Бот спит.", flush=True)
-        return
+   # if now_alm.weekday() >= 5 or (now_alm.month, now_alm.day) in HOLIDAYS:
+       # print(f"[{time_str}] Выходной или праздник. Бот спит.", flush=True)
+       # return
 
     sent_map = state.get("sent", {})
     sent_map = {k: v for k, v in sent_map.items() if isinstance(v, int) and now_ts - v < 86400}
