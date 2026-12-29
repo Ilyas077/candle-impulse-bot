@@ -316,7 +316,8 @@ def main():
     save_state({"sent": sent_map, "active_symbols": active_symbols, "last_opt_ts": last_opt_ts})
 
     if signals:
-        header = f"🏛 <b>HASH HEDGE | MACD ВОЛНА (1H | RR 1:3) | {time_str}</b>\n\n"
+        header = f"📊 <b>БОТ №3: СТАРТ ВОЛНЫ MACD (1:3) | {time_str}</b>\n👉 <i>Действие: вход по рынку, стоп за 12ч экстремум</i>\n\n"
+
         send_telegram(header + "\n\n".join(signals))
     else:
         print(f"[{time_str}] Новых переходов MACD через 0 по {active_symbols} нет.", flush=True)
