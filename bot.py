@@ -210,7 +210,8 @@ def run_reoptimize_macd_85d() -> list:
     return top_s if len(top_s) >= 3 else list(DEFAULT_ACTIVE)
 
 def main():
-    wait_for_1h_close()
+    # wait_for_1h_close()
+
     now_alm = datetime.now(ALMATY_TZ)
     time_str = now_alm.strftime("%d.%m %H:%M")
     now_ts = int(time.time())
