@@ -2,21 +2,20 @@ import time
 import base64
 import requests
 import pandas as pd
+import numpy as np
 
 SYMBOLS = (
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-    "SUIUSDT", "LINKUSDT", "UNIUSDT", "AAVEUSDT", "ENAUSDT",
-    "LDOUSDT", "LTCUSDT", "AVAXUSDT", "DOGEUSDT"
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
+    "XRPUSDT", "SUIUSDT", "LINKUSDT", "UNIUSDT",
+    "AAVEUSDT", "ENAUSDT", "LDOUSDT", "DOGEUSDT"
 )
 
 DEPOSIT = 10000.0
-RISK_PCT = 0.25                 # $25 риск на сделку (Hash Hedge)
-MIN_IMPULSE_PCT = 2.0           # Минимальный движ от 2.0%
-HOLIDAYS = ((12, 25), (1, 1))
+RISK_PCT = 0.25             # $25 риск на сделку (объём автоматически пересчитывается под широкий стоп)
 
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-def download_year_15m(symbol: str) -> pd.DataFrame:
+def download_year_1h(symbol: str) -> pd.DataFrame:
     end_ms = int(time.time() * 1000)
     start_ms = end_ms - 365 * 24 * 3600 * 1000
     all_rows = []
@@ -26,7 +25,7 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
         try:
             r = requests.get(
                 BINANCE_URL,
-                params={"symbol": symbol, "interval": "15m", "startTime": cur_start, "limit": 1000},
+                params={"symbol": symbol, "interval": "1h", "startTime": cur_start, "limit": 1000},
                 timeout=15
             ).json()
             if not isinstance(r, list) or len(r) == 0:
@@ -41,65 +40,50 @@ def download_year_15m(symbol: str) -> pd.DataFrame:
                     float(next(it)),
                     float(next(it))
                 ))
-            cur_start = all_rows[-1][0] + 900_000
+            cur_start = all_rows[-1][0] + 3600_000
             time.sleep(0.05)
         except Exception as e:
             print(f"Ошибка {symbol}: {e}", flush=True)
             break
 
-    if len(all_rows) < 2000:
+    if len(all_rows) < 1000:
         return pd.DataFrame()
 
     df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    df["date"] = df["dt"].dt.date
-    df["hour"] = df["dt"].dt.hour
 
-    # Классический Ишимоку (9, 26, 52) со сдвигом облака на 26 свечей вперёд
+    c = df["close"]
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    sig_line = macd_line.ewm(span=9, adjust=False).mean()
+    df["hist"] = macd_line - sig_line
+    df["ema200"] = c.ewm(span=200, adjust=False).mean()
+
     h, l = df["high"], df["low"]
-    df["tenkan"] = (h.rolling(9).max() + l.rolling(9).min()) / 2.0
-    df["kijun"] = (h.rolling(26).max() + l.rolling(26).min()) / 2.0
-    span_a_raw = (df["tenkan"] + df["kijun"]) / 2.0
-    span_b_raw = (h.rolling(52).max() + l.rolling(52).min()) / 2.0
+    tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
 
-    df["span_a"] = span_a_raw.shift(26)
-    df["span_b"] = span_b_raw.shift(26)
-    df["cloud_top"] = df[["span_a", "span_b"]].max(axis=1)
-    df["cloud_bot"] = df[["span_a", "span_b"]].min(axis=1)
+    # Локальные структурные минимумы и максимумы за последние 12 и 24 часа
+    df["swing_low_12"] = l.rolling(12).min()
+    df["swing_high_12"] = h.rolling(12).max()
+    df["swing_low_24"] = l.rolling(24).min()
+    df["swing_high_24"] = h.rolling(24).max()
 
     return df.dropna().reset_index(drop=True)
-def get_session_tag(hr_utc: int) -> str:
-    # Алматы = UTC + 5:
-    # 00..05 UTC = 05:00..10:59 Алматы (Азия)
-    # 07..11 UTC = 12:00..16:59 Алматы (Европа)
-    # 13..17 UTC = 18:00..22:59 Алматы (Америка)
-    # 18..22 UTC = 23:00..03:59 Алматы (Поздняя Америка / Ночь)
-    if 0 <= hr_utc < 6:
-        return "ASIA"
-    elif 7 <= hr_utc < 12:
-        return "EU"
-    elif 13 <= hr_utc < 18:
-        return "US"
-    elif 18 <= hr_utc < 23:
-        return "NIGHT"
-    return "NONE"
+def backtest_macd_swing_sl(df: pd.DataFrame, mode: str, slope_bars: int, min_hist_ratio: float, use_ema200: bool, swing_win: int, rr: float):
+    closes = df["close"].values
+    highs = df["high"].values
+    lows = df["low"].values
+    hists = df["hist"].values
+    emas = df["ema200"].values
+    atrs = df["atr"].values
+    s_lows = df[f"swing_low_{swing_win}"].values
+    s_highs = df[f"swing_high_{swing_win}"].values
 
-def backtest_ichimoku_all_sessions(df: pd.DataFrame, rr: float):
-    closes = list(df["close"])
-    highs = list(df["high"])
-    lows = list(df["low"])
-    tenkans = list(df["tenkan"])
-    kijuns = list(df["kijun"])
-    ctops = list(df["cloud_top"])
-    cbots = list(df["cloud_bot"])
-    hours = list(df["hour"])
-    dates = list(df["date"])
-
-    sess_results = {"ASIA": [], "EU": [], "US": [], "NIGHT": []}
+    results = []
     in_trade = False
-    side, entry, sl, tp, cur_sess = None, 0.0, 0.0, 0.0, "NONE"
-    traded_sessions = set()
+    side, sl, tp = None, 0.0, 0.0
 
     for i in range(5, len(df)):
         h, l, c = highs[i], lows[i], closes[i]
@@ -107,98 +91,105 @@ def backtest_ichimoku_all_sessions(df: pd.DataFrame, rr: float):
         if in_trade:
             if side == "LONG":
                 if l <= sl:
-                    sess_results[cur_sess].append(-1.05)
+                    results.append(-1.05)
                     in_trade = False
                 elif h >= tp:
-                    sess_results[cur_sess].append(rr - 0.05)
+                    results.append(rr - 0.05)
                     in_trade = False
             else:
                 if h >= sl:
-                    sess_results[cur_sess].append(-1.05)
+                    results.append(-1.05)
                     in_trade = False
                 elif l <= tp:
-                    sess_results[cur_sess].append(rr - 0.05)
+                    results.append(rr - 0.05)
                     in_trade = False
             continue
 
-        d = dates[i]
-        if d.weekday() >= 5 or (d.month, d.day) in HOLIDAYS:
+        atr = atrs[i]
+        if atr <= 0:
             continue
 
-        s_tag = get_session_tag(hours[i])
-        if s_tag == "NONE":
+        if abs(hists[i]) < atr * min_hist_ratio:
             continue
 
-        sess_key = (d, s_tag)
-        if sess_key in traded_sessions:
-            continue
+        if mode == "ZERO_CROSS":
+            if slope_bars == 2:
+                bull = (hists[i] > hists[i-1] > 0) and (hists[i-2] <= 0)
+                bear = (hists[i] < hists[i-1] < 0) and (hists[i-2] >= 0)
+            else:
+                bull = (hists[i] > hists[i-1] > hists[i-2] > 0) and (hists[i-3] <= 0)
+                bear = (hists[i] < hists[i-1] < hists[i-2] < 0) and (hists[i-3] >= 0)
+        else:
+            if slope_bars == 2:
+                bull = (hists[i] > 0) and (hists[i-1] > 0) and ((hists[i] - hists[i-1]) > (hists[i-1] - hists[i-2])) and (hists[i-1] > hists[i-2])
+                bear = (hists[i] < 0) and (hists[i-1] < 0) and ((hists[i] - hists[i-1]) < (hists[i-1] - hists[i-2])) and (hists[i-1] < hists[i-2])
+            else:
+                bull = (hists[i] > hists[i-1] > hists[i-2] > 0) and ((hists[i] - hists[i-1]) > (hists[i-1] - hists[i-2]))
+                bear = (hists[i] < hists[i-1] < hists[i-2] < 0) and ((hists[i] - hists[i-1]) < (hists[i-1] - hists[i-2]))
 
-        low_3 = min(lows[i-2], lows[i-1], lows[i])
-        high_3 = max(highs[i-2], highs[i-1], highs[i])
-        up_move = ((c - low_3) / low_3) * 100.0
-        dn_move = ((high_3 - c) / high_3) * 100.0
-
-        if up_move >= MIN_IMPULSE_PCT and c > ctops[i] and closes[i-3] <= ctops[i-3] and tenkans[i] > kijuns[i]:
-            sl_cand = min(kijuns[i], ctops[i]) * 0.998
+        if bull and (not use_ema200 or c > emas[i]):
+            # Стоп дальше структурного минимума за 12/24 часа + буфер 0.3 ATR
+            sl_cand = s_lows[i] - atr * 0.3
             risk = c - sl_cand
-            sl_pct = (risk / c) * 100.0
-            if 0.45 <= sl_pct <= 2.2:
-                traded_sessions.add(sess_key)
-                in_trade, side, entry, sl, cur_sess = True, "LONG", c, sl_cand, s_tag
-                tp = entry + risk * rr
-
-        elif dn_move >= MIN_IMPULSE_PCT and c < cbots[i] and closes[i-3] >= cbots[i-3] and tenkans[i] < kijuns[i]:
-            sl_cand = max(kijuns[i], cbots[i]) * 1.002
+            if risk > 0 and (risk / c) <= 0.08:
+                in_trade, side, sl, tp = True, "LONG", sl_cand, c + risk * rr
+        elif bear and (not use_ema200 or c < emas[i]):
+            # Стоп дальше структурного максимума за 12/24 часа + буфер 0.3 ATR
+            sl_cand = s_highs[i] + atr * 0.3
             risk = sl_cand - c
-            sl_pct = (risk / c) * 100.0
-            if 0.45 <= sl_pct <= 2.2:
-                traded_sessions.add(sess_key)
-                in_trade, side, entry, sl, cur_sess = True, "SHORT", c, sl_cand, s_tag
-                tp = entry - risk * rr
+            if risk > 0 and (risk / c) <= 0.08:
+                in_trade, side, sl, tp = True, "SHORT", sl_cand, c - risk * rr
 
-    return sess_results
+    total = len(results)
+    if total < 12:
+        return 0, 0.0, -999.0
+    wins = sum(1 for r in results if r > 0)
+    wr = round((wins / total) * 100.0, 1)
+    net_r = round(sum(results), 1)
+    return total, wr, net_r
 
-def run_ichimoku_all():
+def run_macd_swing_tournament():
     risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ИШИМОКУ (9,26,52) + ИМПУЛЬС >= {MIN_IMPULSE_PCT}% ПО ВСЕМ 4 СЕССИЯМ (365 ДНЕЙ | РИСК ${risk_usd}) ===", flush=True)
+    print(f"=== ТУРНИР MACD + НАКЛОН СО СТОПОМ ЗА ЭКСТРЕМУМОМ ВОЛНЫ (1H | 365 ДНЕЙ | РИСК ${risk_usd}) ===", flush=True)
 
     data_map = {}
     for sym in SYMBOLS:
-        df = download_year_15m(sym)
+        df = download_year_1h(sym)
         if not df.empty:
             data_map[sym] = df
 
-    sess_names = {
-        "ASIA":  "1. АЗИЯ (05:00 - 11:00 Алматы)",
-        "EU":    "2. ЕВРОПА (12:00 - 17:00 Алматы)",
-        "US":    "3. АМЕРИКА (18:00 - 23:00 Алматы)",
-        "NIGHT": "4. НОЧЬ / ПОЗДНЯЯ АМЕРИКА (23:00 - 04:00)"
-    }
+    leaderboard = []
 
-    for rr in (2.0, 3.0):
-        print(f"\n==================== ТЕЙК-ПРОФИТ 1:{rr} ====================", flush=True)
-        for s_tag, s_label in sess_names.items():
-            all_r = []
-            plus_coins = []
-            for sym, df in data_map.items():
-                res_dict = backtest_ichimoku_all_sessions(df, rr=rr)
-                r_list = res_dict[s_tag]
-                if r_list:
-                    all_r.extend(r_list)
-                    s_r = round(sum(r_list), 1)
-                    if s_r > 0:
-                        plus_coins.append((s_r, sym, len(r_list)))
+    for mode in ("ZERO_CROSS", "ACCEL"):
+        for slope_bars in (2, 3):
+            for min_hr in (0.05, 0.12, 0.20):
+                for use_ema in (True, False):
+                    for sw_win in (12, 24):
+                        for rr in (2.0, 3.0, 4.0):
+                            tot_r = 0.0
+                            tot_tr = 0
+                            plus_coins = []
 
-            tot_cnt = len(all_r)
-            wins = sum(1 for r in all_r if r > 0)
-            wr = round((wins / tot_cnt) * 100.0, 1) if tot_cnt > 0 else 0.0
-            tot_r = round(sum(all_r), 1)
-            tot_usd = round(tot_r * risk_usd, 1)
-            plus_coins.sort(reverse=True)
-            top_str = ", ".join(f"{s} ({r:+}R, {c} сд.)" for r, s, c in plus_coins[:4])
+                            for sym, df in data_map.items():
+                                cnt, wr, net_r = backtest_macd_swing_sl(df, mode, slope_bars, min_hr, use_ema, sw_win, rr)
+                                if cnt >= 12:
+                                    tot_r += net_r
+                                    tot_tr += cnt
+                                    if net_r > 0:
+                                        plus_coins.append((net_r, sym, cnt, wr))
 
-            print(f"{s_label}", flush=True)
-            print(f"   Сделок: {tot_cnt:3d} ({round(tot_cnt/12, 1)}/мес) | WR: {wr:4.1f}% | Итог: {tot_r:+6.1f}R ({tot_usd:+}$) | Лидеры: {top_str or 'нет'}", flush=True)
+                            if tot_tr >= 120:
+                                plus_coins.sort(reverse=True)
+                                top_s = ", ".join(f"{s}({r:+}R)" for r, s, _, _ in plus_coins[:4])
+                                desc = f"{mode} | баров={slope_bars} | шум>{min_hr}ATR | EMA200={use_ema} | SL_экстрем={sw_win}ч | RR=1:{rr}"
+                                leaderboard.append((round(tot_r, 1), tot_tr, desc, top_s))
+
+    leaderboard.sort(reverse=True)
+    print(f"\nПроверено конфигураций: {len(leaderboard)}. ТОП-10 ЛУЧШИХ НАСТРОЕК ЗА ГОД:\n", flush=True)
+    for idx, (net_r, tr, desc, top_s) in enumerate(leaderboard[:10], 1):
+        usd = round(net_r * risk_usd, 1)
+        print(f"#{idx:2d} | {net_r:+6.1f}R ({usd:+}$) | {tr:4d} сд. | {desc}", flush=True)
+        print(f"     Лидеры: {top_s}", flush=True)
 
 if __name__ == "__main__":
-    run_ichimoku_all()
+    run_macd_swing_tournament()
