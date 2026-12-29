@@ -1,186 +1,325 @@
+import os
+import json
 import time
 import base64
 import requests
-import pandas as pd
+from datetime import datetime, timezone, timedelta
 
-SYMBOLS_24 = (
+# ================= НАСТРОЙКИ 3-ГО БОТА «MACD ZERO-CROSS (24 МОНЕТЫ -> ТОП-6)» =================
+TELEGRAM_TOKEN = "".join((os.environ.get("TG_TOKEN") or "").split())
+CHAT_ID = "".join((os.environ.get("TG_CHAT_ID") or "").split())
+
+DEPOSIT_USDT = 10000.0          # Размер счёта Hash Hedge ($10 000)
+RISK_PCT = 0.25                 # Безопасный риск $25 на сделку
+RR_RATIO = 4.0                  # Тейк-профит 1 к 4 (+$100 на сделку)
+MAX_SIGNALS_PER_HOUR = 2        # Не больше 2 сигналов за один час
+
+# Все 24 ликвидные монеты проп-фирм, из которых бот каждые 14 дней сам отбирает ТОП-6
+CANDIDATE_SYMBOLS = (
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
     "ADAUSDT", "TRXUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT",
     "BCHUSDT", "UNIUSDT", "ATOMUSDT", "ETCUSDT", "XLMUSDT", "HBARUSDT",
     "APTUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT", "INJUSDT", "SUIUSDT"
 )
 
-DEPOSIT = 10000.0
-RISK_PCT = 0.25             # $25 риск на сделку (Hash Hedge)
-RR_RATIO = 4.0              # Тейк-профит 1:4 (+$100)
-HOLIDAYS = ((12, 25), (1, 1))
+# Стартовые 6 монет-лидеров по последнему годовому тесту:
+DEFAULT_ACTIVE = ["ATOMUSDT", "UNIUSDT", "SOLUSDT", "BNBUSDT", "TRXUSDT", "ETHUSDT"]
 
+HOLIDAYS = ((12, 25), (1, 1))
+STATE_FILE = "macd_state.json"
+ALMATY_TZ = timezone(timedelta(hours=5))
+# =============================================================================================
+
+TG_API = base64.b64decode("aHR0cHM6Ly9hcGkudGVsZWdyYW0ub3JnL2JvdA==").decode()
 BINANCE_URL = base64.b64decode("aHR0cHM6Ly9kYXRhLWFwaS5iaW5hbmNlLnZpc2lvbi9hcGkvdjMva2xpbmVz").decode()
 
-def download_year_1h(symbol: str) -> pd.DataFrame:
-    end_ms = int(time.time() * 1000)
-    start_ms = end_ms - 365 * 24 * 3600 * 1000
-    all_rows = []
-    cur_start = start_ms
+def wait_for_1h_close():
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        return
+    now = time.time()
+    rem = 3600 - (now % 3600)
+    if 0 < rem <= 240:
+        print(f"Ждём закрытия 1H свечи: {round(rem + 3.0, 1)} сек...", flush=True)
+        time.sleep(rem + 3.0)
 
-    while cur_start < end_ms:
+def fmt_price(val: float) -> str:
+    if val >= 100:
+        return f"{val:.2f}"
+    elif val >= 1:
+        return f"{val:.4f}"
+    return f"{val:.5f}"
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
         try:
-            r = requests.get(
-                BINANCE_URL,
-                params={"symbol": symbol, "interval": "1h", "startTime": cur_start, "limit": 1000},
-                timeout=15
-            ).json()
-            if not isinstance(r, list) or len(r) == 0:
-                break
-            for item in r:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+def save_state(state: dict):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка сохранения state: {e}", flush=True)
+
+def send_telegram(text: str):
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        print("Ошибка: не заданы TG_TOKEN или TG_CHAT_ID", flush=True)
+        return
+    url = f"{TG_API}{TELEGRAM_TOKEN}/sendMessage"
+    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}
+    try:
+        r = requests.post(url, json=payload, timeout=10)
+        print(f"TG {r.status_code}: {r.text[:80]}", flush=True)
+    except Exception as e:
+        print(f"Ошибка Telegram: {e}", flush=True)
+
+def get_1h_candles(symbol: str, limit: int = 250) -> list:
+    now_ms = int(time.time() * 1000)
+    try:
+        resp = requests.get(
+            BINANCE_URL,
+            params={"symbol": symbol, "interval": "1h", "limit": limit},
+            timeout=12
+        ).json()
+        if isinstance(resp, list) and len(resp) > 205:
+            candles = []
+            for item in resp:
                 it = iter(item)
-                all_rows.append((
-                    int(next(it)),
-                    float(next(it)),
-                    float(next(it)),
-                    float(next(it)),
-                    float(next(it)),
-                    float(next(it))
-                ))
-            cur_start = all_rows[-1][0] + 3600_000
-            time.sleep(0.04)
-        except Exception as e:
-            print(f"Ошибка {symbol}: {e}", flush=True)
+                open_ms = int(next(it))
+                if open_ms + 3600_000 <= now_ms:
+                    candles.append({
+                        "time": open_ms,
+                        "open": float(next(it)),
+                        "high": float(next(it)),
+                        "low": float(next(it)),
+                        "close": float(next(it)),
+                        "vol": float(next(it))
+                    })
+            return candles
+    except Exception as e:
+        print(f"Ошибка загрузки {symbol}: {e}", flush=True)
+    return []
+def calc_ema_series(closes: list, period: int) -> list:
+    n = len(closes)
+    res = list(0.0 for _ in range(n))
+    k = 2.0 / (period + 1)
+    ema = sum(closes[:period]) / period
+    res[period - 1] = ema
+    for i in range(period, n):
+        ema = closes[i] * k + ema * (1.0 - k)
+        res[i] = ema
+    return res
+
+def calc_atr_series(candles: list, period: int = 14) -> list:
+    n = len(candles)
+    atrs = list(0.0 for _ in range(n))
+    trs = [0.0]
+    for i in range(1, n):
+        h, l = candles[i].get("high"), candles[i].get("low")
+        pc = candles[i - 1].get("close")
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    if n <= period:
+        return atrs
+    atr = sum(trs[1:period + 1]) / period
+    atrs[period] = atr
+    for i in range(period + 1, n):
+        atr = (atr * (period - 1) + trs[i]) / period
+        atrs[i] = atr
+    return atrs
+
+def run_reoptimize_macd_85d() -> list:
+    """Раз в 14 дней проверяет все 24 монеты за свежие 85 дней и отбирает ТОП-6 лидеров."""
+    scored = []
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - 85 * 24 * 3600 * 1000
+
+    for sym in CANDIDATE_SYMBOLS:
+        all_c = []
+        cur = start_ms
+        while cur < now_ms:
+            try:
+                r = requests.get(BINANCE_URL, params={"symbol": sym, "interval": "1h", "startTime": cur, "limit": 1000}, timeout=12).json()
+                if not isinstance(r, list) or not r:
+                    break
+                for item in r:
+                    it = iter(item)
+                    ts_v = int(next(it))
+                    if ts_v + 3600_000 <= now_ms:
+                        all_c.append({"time": ts_v, "open": float(next(it)), "high": float(next(it)), "low": float(next(it)), "close": float(next(it))})
+                cur = all_c[-1]["time"] + 3600_000
+                time.sleep(0.04)
+            except Exception:
+                break
+
+        if len(all_c) < 250:
+            continue
+
+        closes = [c["close"] for c in all_c]
+        highs = [c["high"] for c in all_c]
+        lows = [c["low"] for c in all_c]
+        e12 = calc_ema_series(closes, 12)
+        e26 = calc_ema_series(closes, 26)
+        macd_l = [e12[i] - e26[i] for i in range(len(closes))]
+        sig_l = calc_ema_series(macd_l, 9)
+        hist = [macd_l[i] - sig_l[i] for i in range(len(closes))]
+        e200 = calc_ema_series(closes, 200)
+        atrs = calc_atr_series(all_c, 14)
+
+        net_r, tr_cnt = 0.0, 0
+        in_tr, side, sl, tp = False, None, 0.0, 0.0
+
+        for i in range(205, len(all_c)):
+            h, l, c = highs[i], lows[i], closes[i]
+            if in_tr:
+                if side == "LONG":
+                    if l <= sl: net_r -= 1.05; in_tr = False
+                    elif h >= tp: net_r += (RR_RATIO - 0.05); in_tr = False
+                else:
+                    if h >= sl: net_r -= 1.05; in_tr = False
+                    elif l <= tp: net_r += (RR_RATIO - 0.05); in_tr = False
+                continue
+
+            atr = atrs[i]
+            if atr <= 0 or abs(hist[i]) < atr * 0.05:
+                continue
+
+            if (hist[i] > hist[i-1] > 0) and (hist[i-2] <= 0) and (c > e200[i]):
+                sl_c = min(lows[i-11:i+1]) - atr * 0.3
+                risk = c - sl_c
+                if risk > 0 and (risk / c) <= 0.08:
+                    in_tr, side, sl, tp = True, "LONG", sl_c, c + risk * RR_RATIO
+                    tr_cnt += 1
+            elif (hist[i] < hist[i-1] < 0) and (hist[i-2] >= 0) and (c < e200[i]):
+                sl_c = max(highs[i-11:i+1]) + atr * 0.3
+                risk = sl_c - c
+                if risk > 0 and (risk / c) <= 0.08:
+                    in_tr, side, sl, tp = True, "SHORT", sl_c, c - risk * RR_RATIO
+                    tr_cnt += 1
+
+        if tr_cnt >= 4 and net_r > 0:
+            scored.append((round(net_r, 1), sym))
+
+    scored.sort(reverse=True)
+    top_s = [s for _, s in scored[:6]]
+    return top_s if len(top_s) >= 3 else list(DEFAULT_ACTIVE)
+
+def main():
+    wait_for_1h_close()
+    now_alm = datetime.now(ALMATY_TZ)
+    time_str = now_alm.strftime("%d.%m %H:%M")
+    now_ts = int(time.time())
+
+    state = load_state()
+    last_opt_ts = state.get("last_opt_ts", 0)
+    active_symbols = state.get("active_symbols", list(DEFAULT_ACTIVE))
+
+    if (now_alm.weekday() == 6 and now_ts - last_opt_ts >= 10 * 86400) or last_opt_ts == 0:
+        print(f"[{time_str}] Запуск плановой авто-адаптации MACD-бота по 24 монетам за 85 дней...", flush=True)
+        active_symbols = run_reoptimize_macd_85d()
+        last_opt_ts = now_ts
+        state.update({"active_symbols": active_symbols, "last_opt_ts": last_opt_ts})
+        save_state(state)
+        send_telegram(f"🔄 <b>АВТО-АДАПТАЦИЯ MACD-БОТА (24 -> ТОП-6)</b>\nАктуальные лидеры на следующие 14 дней:\n<b>{', '.join(active_symbols)}</b>")
+
+    if now_alm.weekday() >= 5 or (now_alm.month, now_alm.day) in HOLIDAYS:
+        print(f"[{time_str}] Выходной или праздник. Бот спит.", flush=True)
+        return
+
+    sent_map = state.get("sent", {})
+    sent_map = {k: v for k, v in sent_map.items() if isinstance(v, int) and now_ts - v < 86400}
+
+    risk_usdt = DEPOSIT_USDT * (RISK_PCT / 100.0)
+    signals = []
+
+    for sym in active_symbols:
+        if len(signals) >= MAX_SIGNALS_PER_HOUR:
             break
 
-    if len(all_rows) < 1000:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(all_rows, columns=("ts", "open", "high", "low", "close", "vol"))
-    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    df["date"] = df["dt"].dt.date
-
-    c = df["close"]
-    ema12 = c.ewm(span=12, adjust=False).mean()
-    ema26 = c.ewm(span=26, adjust=False).mean()
-    macd_line = ema12 - ema26
-    sig_line = macd_line.ewm(span=9, adjust=False).mean()
-    df["hist"] = macd_line - sig_line
-    df["ema200"] = c.ewm(span=200, adjust=False).mean()
-
-    h, l = df["high"], df["low"]
-    tr = pd.concat((h - l, (h - c.shift()).abs(), (l - c.shift()).abs()), axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    df["swing_low_12"] = l.rolling(12).min()
-    df["swing_high_12"] = h.rolling(12).max()
-
-    return df.dropna().reset_index(drop=True)
-def collect_coin_trades(sym: str, df: pd.DataFrame) -> list:
-    """Возвращает список сделок: (entry_ts, exit_ts, date, r_net, strength)"""
-    closes = df["close"].values
-    highs = df["high"].values
-    lows = df["low"].values
-    hists = df["hist"].values
-    emas = df["ema200"].values
-    atrs = df["atr"].values
-    s_lows = df["swing_low_12"].values
-    s_highs = df["swing_high_12"].values
-    ts_arr = df["ts"].values
-    dates = df["date"].values
-
-    trades = []
-    in_trade = False
-    side, sl, tp = None, 0.0, 0.0
-    ent_ts, ent_date, strength = 0, None, 0.0
-
-    for i in range(5, len(df)):
-        h, l, c = highs[i], lows[i], closes[i]
-
-        if in_trade:
-            if side == "LONG":
-                if l <= sl:
-                    trades.append((ent_ts, int(ts_arr[i]), ent_date, -1.05, strength))
-                    in_trade = False
-                elif h >= tp:
-                    trades.append((ent_ts, int(ts_arr[i]), ent_date, RR_RATIO - 0.05, strength))
-                    in_trade = False
-            else:
-                if h >= sl:
-                    trades.append((ent_ts, int(ts_arr[i]), ent_date, -1.05, strength))
-                    in_trade = False
-                elif l <= tp:
-                    trades.append((ent_ts, int(ts_arr[i]), ent_date, RR_RATIO - 0.05, strength))
-                    in_trade = False
+        candles = get_1h_candles(sym, limit=250)
+        if len(candles) < 210:
             continue
 
-        d = dates[i]
-        if d.weekday() >= 5 or (d.month, d.day) in HOLIDAYS:
+        closes = [c["close"] for c in candles]
+        highs = [c["high"] for c in candles]
+        lows = [c["low"] for c in candles]
+
+        ema12 = calc_ema_series(closes, 12)
+        ema26 = calc_ema_series(closes, 26)
+        macd_line = [ema12[i] - ema26[i] for i in range(len(closes))]
+        sig_line = calc_ema_series(macd_line, 9)
+        hist = [macd_line[i] - sig_line[i] for i in range(len(closes))]
+
+        ema200 = calc_ema_series(closes, 200)[-1]
+        atr = calc_atr_series(candles, 14)[-1]
+
+        if atr <= 0:
             continue
 
-        atr = atrs[i]
-        if atr <= 0 or abs(hists[i]) < atr * 0.05:
+        c = closes[-1]
+        h0, h1, h2 = hist[-1], hist[-2], hist[-3]
+
+        if abs(h0) < atr * 0.05:
             continue
 
-        bull = (hists[i] > hists[i-1] > 0) and (hists[i-2] <= 0) and (c > emas[i])
-        bear = (hists[i] < hists[i-1] < 0) and (hists[i-2] >= 0) and (c < emas[i])
+        bull = (h0 > h1 > 0) and (h2 <= 0) and (c > ema200)
+        bear = (h0 < h1 < 0) and (h2 >= 0) and (c < ema200)
 
-        if bull:
-            sl_cand = s_lows[i] - atr * 0.3
-            risk = c - sl_cand
-            if risk > 0 and (risk / c) <= 0.08:
-                in_trade, side, sl, tp = True, "LONG", sl_cand, c + risk * RR_RATIO
-                ent_ts, ent_date = int(ts_arr[i]), d
-                strength = abs(hists[i]) / atr
-        elif bear:
-            sl_cand = s_highs[i] + atr * 0.3
-            risk = sl_cand - c
-            if risk > 0 and (risk / c) <= 0.08:
-                in_trade, side, sl, tp = True, "SHORT", sl_cand, c - risk * RR_RATIO
-                ent_ts, ent_date = int(ts_arr[i]), d
-                strength = abs(hists[i]) / atr
+        swing_low_12 = min(lows[-12:])
+        swing_high_12 = max(highs[-12:])
 
-    return trades
+        if bull and now_ts - sent_map.get(f"{sym}_L", 0) >= 28800:
+            sl = swing_low_12 - atr * 0.3
+            risk_per_coin = c - sl
+            sl_pct = round((risk_per_coin / c) * 100.0, 2)
+            if risk_per_coin > 0 and sl_pct <= 8.0:
+                sent_map.update({f"{sym}_L": now_ts})
+                tp = c + risk_per_coin * RR_RATIO
+                pos_coins = round(risk_usdt / risk_per_coin, 3)
+                pos_usdt = round(pos_coins * c, 1)
+                profit_usdt = round(risk_usdt * RR_RATIO, 1)
+                signals.append(
+                    f"🟢📊 <b>MACD ZERO-CROSS LONG — {sym}.P (1H)</b>\n\n"
+                    f"📈 Переход гистограммы выше 0 + наклон 2 баров (выше EMA 200)\n"
+                    f"💰 Вход: <code>{fmt_price(c)}</code>\n"
+                    f"🛑 Стоп за 12ч мин.: <code>{fmt_price(sl)}</code> (-{risk_usdt}$ | {sl_pct}%)\n"
+                    f"🎯 Тейк-профит (1:{RR_RATIO}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+                )
 
-def simulate_concurrent_cap(all_trades: list, max_open: int, risk_usd: float, title: str):
-    """Симулирует портфель с жёстким лимитом на число ОДНОВРЕМЕННО открытых сделок."""
-    sorted_tr = sorted(all_trades, key=lambda x: (x[0], -x[4]))
-    active_exits = []
-    daily_pnl = {}
-    accepted = []
+        elif bear and now_ts - sent_map.get(f"{sym}_S", 0) >= 28800:
+            sl = swing_high_12 + atr * 0.3
+            risk_per_coin = sl - c
+            sl_pct = round((risk_per_coin / c) * 100.0, 2)
+            if risk_per_coin > 0 and sl_pct <= 8.0:
+                sent_map.update({f"{sym}_S": now_ts})
+                tp = c - risk_per_coin * RR_RATIO
+                pos_coins = round(risk_usdt / risk_per_coin, 3)
+                pos_usdt = round(pos_coins * c, 1)
+                profit_usdt = round(risk_usdt * RR_RATIO, 1)
+                signals.append(
+                    f"🔴📊 <b>MACD ZERO-CROSS SHORT — {sym}.P (1H)</b>\n\n"
+                    f"📉 Переход гистограммы ниже 0 + наклон 2 баров (ниже EMA 200)\n"
+                    f"💰 Вход: <code>{fmt_price(c)}</code>\n"
+                    f"🛑 Стоп за 12ч макс.: <code>{fmt_price(sl)}</code> (-{risk_usdt}$ | {sl_pct}%)\n"
+                    f"🎯 Тейк-профит (1:{RR_RATIO}): <code>{fmt_price(tp)}</code> (+{profit_usdt}$)\n"
+                    f"⚖️ Объём: <b>{pos_coins} {sym.replace('USDT', '')}</b> (~{pos_usdt}$)"
+                )
 
-    for ent_ts, ext_ts, d, r_net, strength in sorted_tr:
-        # Убираем сделки, которые к моменту нового входа уже закрылись по стопу или тейку
-        active_exits = [t for t in active_exits if t > ent_ts]
-        if len(active_exits) >= max_open:
-            continue
-        active_exits.append(ext_ts)
-        accepted.append((ext_ts, r_net))
-        daily_pnl[d] = daily_pnl.get(d, 0.0) + r_net * risk_usd
+        time.sleep(0.12)
 
-    accepted.sort(key=lambda x: x[0])
-    eq, peak, max_dd = 0.0, 0.0, 0.0
-    for _, r_net in accepted:
-        eq += r_net * risk_usd
-        peak = max(peak, eq)
-        max_dd = max(max_dd, peak - eq)
+    save_state({"sent": sent_map, "active_symbols": active_symbols, "last_opt_ts": last_opt_ts})
 
-    worst_day = min(daily_pnl.values()) if daily_pnl else 0.0
-    tot_cnt = len(accepted)
-    wins = sum(1 for _, r in accepted if r > 0)
-    wr = round((wins / tot_cnt) * 100.0, 1) if tot_cnt > 0 else 0.0
-
-    print(f"\n{title}", flush=True)
-    print(f"   Сделок за год: {tot_cnt} (~{round(tot_cnt/12.0, 1)}/мес) | WR: {wr}%", flush=True)
-    print(f"   Чистая прибыль: {round(eq, 1):+}$ ({round(eq/100, 1):+}%) | Худший день: ${round(worst_day, 1)} | Макс. просадка: -${round(max_dd, 1)}", flush=True)
-
-def run_24coins_test():
-    risk_usd = DEPOSIT * (RISK_PCT / 100.0)
-    print(f"=== ТЕСТ ПО 24 МОНЕТАМ С ЛИМИТОМ ОДНОВРЕМЕННЫХ СДЕЛОК (365 ДНЕЙ | РИСК ${risk_usd}) ===", flush=True)
-
-    all_trades = []
-    for sym in SYMBOLS_24:
-        df = download_year_1h(sym)
-        if not df.empty:
-            all_trades.extend(collect_coin_trades(sym, df))
-
-    simulate_concurrent_cap(all_trades, max_open=2, risk_usd=risk_usd, title="1. ВСЕ 24 МОНЕТЫ | Не более 2 открытых сделок одновременно (макс. риск -$50):")
-    simulate_concurrent_cap(all_trades, max_open=3, risk_usd=risk_usd, title="2. ВСЕ 24 МОНЕТЫ | Не более 3 открытых сделок одновременно (макс. риск -$75):")
+    if signals:
+        header = f"🏛 <b>HASH HEDGE | MACD ВОЛНА (1H | RR 1:4) | {time_str}</b>\n\n"
+        send_telegram(header + "\n\n".join(signals))
+    else:
+        print(f"[{time_str}] Новых переходов MACD через 0 по {active_symbols} нет.", flush=True)
 
 if __name__ == "__main__":
-    run_24coins_test()
+    main()
